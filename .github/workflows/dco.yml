@@ -2,6 +2,9 @@ name: DCO
 
 on:
   pull_request:
+  # A backstop: an edited squash message or a direct push to main shows red.
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -18,6 +21,7 @@ jobs:
       # as in conn3xorg/conn3x. Dependabot can't sign off; its PRs are
       # reviewed instead.
       - name: Check Signed-off-by on every commit
+        if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
@@ -37,3 +41,201 @@ jobs:
             exit 1
           fi
           echo "All commits are signed off."
+      # The same check as scripts/no-ai-attribution.sh in conn3xorg/conn3x,
+      # which documents what it refuses.
+      # Commits are checked on pull requests and pushes to main; the title
+      # and body only on pull requests, and not on Dependabot's, which quote
+      # upstream release notes. Both pass through env, never into the script.
+      - name: Refuse AI attribution lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.body || '' }}
+        run: |
+          set -- "$BASE" "$HEAD"
+          set -euo pipefail
+
+          IFS= read -r -d '' py <<'PY' || true
+          import re, sys, unicodedata
+          DROP = dict.fromkeys(map(ord, "\u034f\u115f\u1160\u17b4\u17b5\u3164\uffa0"))
+          LOOK = str.maketrans(
+              "\u0430\u0410\u0432\u0412\u0441\u0421\u0435\u0415\u04bb\u041d\u0456\u0406\u0458\u0408\u043a\u041a\u043c\u041c\u043e\u041e\u0440\u0420\u0455\u0405\u0442\u0422\u0445\u0425\u0443\u0423\u0501\u04cf\u0261"
+              "\u03b1\u0391\u0392\u03b5\u0395\u0396\u03b7\u0397\u03b9\u0399\u03ba\u039a\u039c\u03bd\u039d\u03bf\u039f\u03c1\u03a1\u03c4\u03a4\u03c5\u03a5\u03c7\u03a7"
+              "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d",
+              "aAbBcCeEhHiIjJkKmMoOpPsStTxXyYdlg"
+              "aABeEZnHiIkKMvNoOpPtTuYxX"
+              "----------")
+          CORE = ("claude[-_ ]?code|claude|anthropic|openai|chatgpt|gpt|copilot|gemini|cursor|codeium"
+                  "|fable|opus|sonnet|haiku|codex|devin|aider|windsurf|grok|jules|amp|opencode")
+          CORE_TOKEN = re.compile(r"(?:%s)(?:\d[a-z0-9]*)?" % CORE)
+          FILLER = set("agent agents app bot code ai assistant model cli swe coding pro max mini nano flash lite "
+                       "ultra turbo preview latest chat github google microsoft deepmind cognition sourcegraph "
+                       "xai labs the and via by thinking instant my our friend buddy pal".split())
+          # A product name is an identity wherever it appears in a name.
+          UNAMBIG = re.compile(r"(?<![a-z0-9])(?:copilot|chatgpt|codex|gpt[\W_]*\d|anthropic|openai|claude[\W_]*code"
+                               r"|gemini[\W_]*cli|opencode|devin[\W_]*ai|aider|windsurf|codeium)(?![a-z])")
+          # A word that is also a person's name counts with a model, tool or qualifier word.
+          AMBIG = re.compile(r"(?:claude|gemini|cursor|devin|jules|amp|fable|grok)\d*")
+          QUAL = set("opus sonnet haiku code ai bot assistant helper agent via model context bedrock vertex".split())
+          VERSION = re.compile(r"v?\d+(?:\.\d+)*[a-z]{0,2}")
+          NAME = re.compile(r"(?<![a-z0-9])(?:%s)(?![a-z])" % CORE)
+          DOMAINS = (r"(?:[a-z0-9-]+\.)*(?:anthropic\.com|claude\.(?:ai|com)|openai\.com|chatgpt\.com|cursor\.(?:com|sh)"
+                     r"|anysphere\.co|codeium\.com|windsurf\.(?:com|ai)|cognition\.ai|cognition-labs\.com|devin\.ai"
+                     r"|aider\.chat|x\.ai|ampcode\.com|opencode\.ai)(?![a-z0-9-])")
+          VENDOR = re.compile("@" + DOMAINS)
+          VENDOR_URL = re.compile(r"(?:[a-z][a-z0-9+.-]*://|www\.)" + DOMAINS)
+          URL = re.compile(r"[a-z][a-z0-9+.-]*://|www\.")
+          KEY = re.compile(r"^[\W_]*(?:(?:ai[\W_]*)?(?:co[\W_]*(?:authored|developed)|authored|written|created|made|built"
+                           r"|assisted|generated)[\W_]*by(?![a-z0-9])|pair[\W_]*programmed[\W_]*with(?![a-z0-9])"
+                           r"|(?:model|tool)[ \t]*:)")
+          AMP_THREAD = re.compile(r"^[\W_]*amp[\W_]*thread[\W_]*id(?![a-z0-9])")
+          # Anywhere in a line; the value runs to the next punctuation.
+          MID = re.compile(r"(?<![a-z0-9])(?:with[\W_]+the[\W_]+help[\W_]+of|assisted[\W_]+by)(?![a-z0-9])[\s:]*([^,.;:!?]*)")
+          GEN = re.compile(r"^[\W_]*(?:generated|created|written|made|built)[\W_]+(?:with|using|via)(?![a-z0-9])")
+          # The name right after "... with", as its own token: not cursor-based, amp-hours, tools/cursor-x.
+          GEN_NAME = re.compile(r"[\s\[(*_`\"']*(?:%s)(?:\d[a-z0-9.]*)?(?![a-z0-9_/]|-[a-z]|\.[a-z0-9])" % CORE)
+          TRAILER = re.compile(r"^[\W_]*[a-z][a-z0-9]*(?:[\W_]+[a-z0-9]+){0,3}[\W_]*:")
+          ROBOT = "\U0001f916"
+
+          def base(s):
+              s = unicodedata.normalize("NFKD", s.translate(DROP))
+              s = "".join(c for c in s if unicodedata.category(c) not in ("Mn", "Me", "Cf"))
+              return s.translate(LOOK)
+
+          def leet(m):
+              t = m.group(0)
+              if not re.search(r"[A-Za-z]", t):
+                  return t  # a version, left alone
+              return t.replace("I", "l").lower().replace("1", "l").replace("0", "o")
+
+          def forms(s):
+              # The structure form, then the name forms: as written, and de-obfuscated.
+              b = base(s)
+              return b.casefold(), (b.casefold(), re.sub(r"[A-Za-z0-9]+", leet, b).casefold())
+
+          def toolish(text):
+              toks = re.findall(r"[a-z0-9]+(?:\.[0-9]+)*", text)
+              if UNAMBIG.search(text):
+                  return True
+              if any(AMBIG.fullmatch(t) for t in toks) and (
+                      "(" in text or URL.search(text) or any(t in QUAL or VERSION.fullmatch(t) for t in toks)):
+                  return True
+              core = False
+              for t in toks:
+                  if CORE_TOKEN.fullmatch(t) or t == "claudecode":
+                      core = True
+                  elif t not in FILLER and not VERSION.fullmatch(t):
+                      return False
+              return core
+
+          def identity(text):
+              if VENDOR.search(text) or VENDOR_URL.search(text):
+                  return True
+              m = re.search(r"<([^<>]*)>", text)
+              email = m.group(1) if m else ""
+              if not m:
+                  e = re.search(r"[\w.+-]+@[\w.-]+", text)
+                  email = e.group(0) if e else ""
+              name = (text.replace(email, " ") if email else text).replace("<", " ").replace(">", " ")
+              # An app's GitHub address, like 198982749+Copilot@users.noreply.github.com.
+              local = re.sub(r"^\d+\+", "", email.split("@")[0]) if email.endswith("@users.noreply.github.com") else ""
+              return toolish(name) or (local != "" and toolish(local.replace(".", " ")))
+
+          def flagged(lines, i):
+              k, names = forms(lines[i])
+              nxts = forms(lines[i + 1])[1] if i + 1 < len(lines) else ("", "")
+              if (TRAILER.match(k) and VENDOR.search(k)) or AMP_THREAD.match(k):
+                  return k
+              for n, nxt in zip(names, nxts):
+                  m = KEY.match(k)
+                  if m:
+                      rest = n[m.end():]
+                      if not re.sub(r"[\W_]", "", rest):
+                          rest = nxt  # the value folded onto the next line
+                      if identity(rest):
+                          return n
+                  m = GEN.match(k)
+                  if m:
+                      rest = n[m.end():]
+                      if not re.sub(r"[\W_]", "", rest):
+                          rest = re.sub(r"^[\W_]*", " ", nxt)
+                      if GEN_NAME.match(rest):
+                          return n
+                  if any(identity(v) for v in MID.findall(n)):
+                      return n
+                  if ROBOT in k and (re.match(r"^[\s>*+#|_-]*" + ROBOT, k) or NAME.search(n)):
+                      return n
+              return None
+
+          mode = sys.argv[1]
+          lines = sys.stdin.buffer.read().decode("utf-8", "replace").splitlines()
+          out = []
+          for i, line in enumerate(lines):
+              if mode == "who":
+                  hit = next((n for n in forms(line)[1] if identity(n)), None)
+              else:
+                  hit = flagged(lines, i)
+              if hit is not None:
+                  out.append("    line %d: %s\n" % (i + 1, hit.strip()[:200]))
+          sys.stdout.buffer.write("".join(out).encode("utf-8", "replace"))
+          PY
+          hits() { printf '%s\n' "$2" | python3 -I -c "$py" "$1"; }
+
+          if [ -z "${1//0/}" ] || ! git cat-file -e "$1^{commit}" 2>/dev/null; then
+            revs=$(git rev-parse "$2^{commit}")
+          else
+            revs=$(git rev-list "$1..$2")
+          fi
+
+          bad_msg=0
+          bad_who=0
+          for sha in $revs; do
+            found=$(hits msg "$(git log -1 --format=%B "$sha")")
+            if [ -n "$found" ]; then
+              echo "commit $(git log -1 --format='%h %s' "$sha") has an AI attribution line:"
+              echo "$found"
+              bad_msg=1
+            fi
+            found=$(hits who "$(git log -1 --format='%an <%ae>%n%cn <%ce>' "$sha")")
+            if [ -n "$found" ]; then
+              echo "commit $(git log -1 --format='%h %s' "$sha") has an AI author or committer (line 1 author, 2 committer):"
+              echo "$found"
+              bad_who=1
+            fi
+          done
+
+          bad_pr=0
+          for field in title body; do
+            if [ "$field" = title ]; then text=${PR_TITLE-}; else text=${PR_BODY-}; fi
+            found=$(hits msg "$text")
+            if [ -n "$found" ]; then
+              echo "pull request $field has an AI attribution line:"
+              echo "$found"
+              bad_pr=1
+            fi
+          done
+
+          if [ "$bad_msg" -ne 0 ]; then
+            echo
+            echo "Remove the line from each commit message: 'git commit --amend' for the"
+            echo "last commit, 'git rebase -i' with 'reword' for older ones, then force-push."
+          fi
+          if [ "$bad_who" -ne 0 ]; then
+            echo
+            echo "Make yourself the author: 'git commit --amend --reset-author', or for older"
+            echo "commits 'git rebase -i --exec \"git commit --amend --no-edit --reset-author\"',"
+            echo "then force-push."
+          fi
+          if [ "$bad_pr" -ne 0 ]; then
+            echo
+            echo "Edit the pull request title or description on GitHub to remove the line."
+          fi
+          if [ "$bad_msg" -ne 0 ] || [ "$bad_who" -ne 0 ] || [ "$bad_pr" -ne 0 ]; then
+            echo
+            echo "If a flagged line is a real person (a co-author called just Devin or"
+            echo "Jules, or someone at an AI vendor's address, which is always refused),"
+            echo "note that in the pull request: a maintainer can merge it as an exception."
+            exit 1
+          fi
+          echo "No AI attribution lines."
